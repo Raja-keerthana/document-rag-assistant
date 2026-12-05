@@ -32,3 +32,11 @@ BM25_WEIGHT = 0.5
 
 
 HYBRID_MAX_DISTANCE = 0.9
+
+# Reranking (CrossEncoder)
+RERANKER_MODEL_NAME = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+RERANK_CANDIDATES = 20   # chunks fetched before reranking down to TOP_K
+
+# Evaluation
+EVAL_DIR = BASE_DIR / "eval"
+EVAL_RESULTS_DIR = BASE_DIR / "eval_results"

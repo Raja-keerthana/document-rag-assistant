@@ -1,10 +1,15 @@
+streamlit>=1.50
 pypdf
 langchain-text-splitters
 sentence-transformers
 faiss-cpu
+rank-bm25
 transformers
 sentencepiece
 torch
 numpy
-google-generativeai
+pandas
+plotly
+google-genai
 python-dotenv
+pytest

@@ -1,8 +1,9 @@
 
 import time
 
-from src.config import TOP_K, MAX_DISTANCE, HYBRID_MAX_DISTANCE
+from src.config import TOP_K, MAX_DISTANCE, HYBRID_MAX_DISTANCE, RERANK_CANDIDATES
 from src.retriever import retrieve_relevant_chunks
+from src.reranker import rerank_chunks
 from src.llm import (
     build_context,
     build_prompt,
@@ -17,6 +18,71 @@ from src.llm import (
 # Question Answering
 # ------------------------------------------------------------------
 
+def retrieve(
+    question: str,
+    model,
+    index,
+    metadata: list,
+    k: int = TOP_K,
+    bm25_index=None,
+    reranker=None,
+    rerank_candidates: int = RERANK_CANDIDATES,
+) -> list:
+    """
+    Retrieval step on its own (semantic or hybrid, optionally reranked).
+    Used by run_rag_pipeline and by retrieval-only evaluation.
+    """
+    if reranker is None:
+        return retrieve_relevant_chunks(
+            question, model, index, metadata, k=k, bm25_index=bm25_index,
+        )
+    candidates = retrieve_relevant_chunks(
+        question, model, index, metadata,
+        k=max(rerank_candidates, k), bm25_index=bm25_index,
+    )
+    return rerank_chunks(question, candidates, reranker, top_k=k)
+
+
+def _to_sources(retrieved_chunks: list) -> list:
+    return [
+        {
+            "source": c["source"],
+            "chunk_index": c["chunk_index"],
+            "score": c["score"],
+            "text": c["text"],
+            "retrieval_source": c.get("retrieval_source", "semantic"),
+            "rerank_score": c.get("rerank_score"),
+        }
+        for c in retrieved_chunks
+    ]
+
+
+def run_retrieval_only(
+    question: str,
+    model,
+    index,
+    metadata: list,
+    k: int = TOP_K,
+    bm25_index=None,
+    reranker=None,
+) -> dict:
+    """Same output shape as run_rag_pipeline, but skips generation (answer=None)."""
+    start = time.perf_counter()
+    chunks = retrieve(question, model, index, metadata, k=k,
+                      bm25_index=bm25_index, reranker=reranker)
+    elapsed = (time.perf_counter() - start) * 1000
+    return {
+        "question": question,
+        "sources": _to_sources(chunks),
+        "answer": None,
+        "eval_meta": {
+            "retrieval_time_ms": elapsed,
+            "generation_time_ms": 0.0,
+            "total_time_ms": elapsed,
+        },
+    }
+
+
 def run_rag_pipeline(
     question: str,
     model,
@@ -27,32 +93,25 @@ def run_rag_pipeline(
     k: int = TOP_K,
     max_distance: float = MAX_DISTANCE,
     bm25_index=None,
+    reranker=None,
 ) -> dict:
-    
+
     total_start = time.perf_counter()
 
-    
+
     effective_max_distance = (
         HYBRID_MAX_DISTANCE if bm25_index is not None else max_distance
     )
 
-    # ---- Retrieval ----
+    # ---- Retrieval (+ optional reranking) ----
     retrieval_start = time.perf_counter()
-    retrieved_chunks = retrieve_relevant_chunks(
-        question, model, index, metadata, k=k, bm25_index=bm25_index,
+    retrieved_chunks = retrieve(
+        question, model, index, metadata, k=k,
+        bm25_index=bm25_index, reranker=reranker,
     )
     retrieval_time_ms = (time.perf_counter() - retrieval_start) * 1000
 
-    sources = [
-        {
-            "source": c["source"],
-            "chunk_index": c["chunk_index"],
-            "score": c["score"],
-            "text": c["text"],
-            "retrieval_source": c.get("retrieval_source", "semantic"),
-        }
-        for c in retrieved_chunks
-    ]
+    sources = _to_sources(retrieved_chunks)
 
     def _gate_response(answer: str) -> dict:
         """Return a blocked response with partial eval_meta."""
@@ -67,6 +126,7 @@ def run_rag_pipeline(
                 "prompt_length": 0,
                 "context_length": 0,
                 "generator": generator,
+                "reranked": reranker is not None,
             },
         }
 
@@ -106,6 +166,7 @@ def run_rag_pipeline(
             "prompt_length": len(prompt),
             "context_length": len(context),
             "generator": generator,
+            "reranked": reranker is not None,
         },
     }
 

@@ -3,7 +3,7 @@
 
 An end-to-end **Retrieval-Augmented Generation (RAG)** system for querying and analysing research PDFs, built with **Streamlit**.
 
-The system combines **semantic retrieval (FAISS)** and **keyword retrieval (BM25)**, with optional **CrossEncoder reranking**, relevance-based hallucination control, multi-model answer generation, literature review synthesis, and a live **RAG performance and evaluation dashboard**.
+The system combines **semantic retrieval (FAISS)** and **keyword retrieval (BM25)**, with optional **CrossEncoder reranking**, relevance-based hallucination control, multi-model answer generation, literature review synthesis, a live query performance dashboard, and a **ground-truth evaluation framework** (retrieval metrics, LLM-judged faithfulness, refusal accuracy) that compares retrieval setups side by side.
 
 ---
 
@@ -27,7 +27,9 @@ Upload  research PDFs → ask questions → retrieve relevant passages → gener
 | **Hallucination Control** | Relevance gate before LLM generation |
 | **Answer Generation** | Gemini 2.5 Flash or local FLAN-T5 |
 | **Literature Review** | Per-document summarization followed by corpus-level synthesis |
-| **Evaluation Dashboard** | Retrieval, reranking, generation latency, similarity scores and source distribution |
+| **Query Dashboard** | Per-question latency, similarity scores and source distribution |
+| **RAG Evaluation** | Hit@k, Recall@k, MRR, nDCG, context recall, token F1, semantic similarity, LLM-judged faithfulness / correctness, refusal accuracy |
+| **Test-set Generation** | Synthetic Q&A pairs generated from your own chunks, plus unanswerable questions |
 | **Frontend** | Streamlit |
 
 ---
@@ -100,14 +102,24 @@ document-rag-assistant/
 │   ├── reranker.py
 │   ├── llm.py
 │   ├── pipeline.py
-│   └── evaluator.py
+│   ├── evaluator.py
+│   ├── rag_eval.py
+│   └── testset_generator.py
 │
+├── eval/
+│   └── eval_set.example.json
+├── tests/
+│   ├── test_rag_eval.py
+│   └── test_end_to_end.py
 ├── .gitignore
 ├── README.md
 ├── app.py
+├── evaluate.py
+├── pytest.ini
 ├── requirements.txt
 ├── test_imports.py
 └── test_pipeline.py
+```
 
 ---
 
@@ -125,7 +137,10 @@ document-rag-assistant/
 | `reranker.py`     | Performs optional CrossEncoder reranking                |
 | `llm.py`          | Handles Gemini / FLAN-T5 generation                     |
 | `pipeline.py`     | Core RAG and literature-review pipelines                |
-| `evaluator.py`    | Calculates and visualizes retrieval/performance metrics |
+| `evaluator.py`    | Per-query performance metrics and charts                |
+| `rag_eval.py`     | Ground-truth evaluation metrics, LLM judge, reports     |
+| `testset_generator.py` | Builds a synthetic evaluation set from your chunks |
+| `evaluate.py`     | Command-line evaluation runner                          |
 
 ---
 
@@ -387,9 +402,9 @@ The number of API calls therefore depends on the number of documents rather than
 
 ---
 
-# 📊 Evaluation & Performance Dashboard
+# 📊 Query Performance Dashboard
 
-The application includes a live dashboard for monitoring **RAG retrieval and pipeline performance**.
+Section 4 of the app shows a live dashboard for the **last question asked**: latency, retrieval behaviour and source attribution.
 
 ## Metrics
 
@@ -446,7 +461,76 @@ Retrieval → Reranking → Generation
 
 These metrics provide visibility into **retrieval behavior, source attribution, and system performance**.
 
-> **Note:** The current dashboard focuses primarily on retrieval analytics and pipeline performance. Ground-truth RAG quality metrics such as Context Precision, Context Recall, Faithfulness, and Answer Correctness can be added using a labeled evaluation dataset.
+---
+
+# 🧪 RAG Evaluation
+
+The dashboard above shows *how fast* the system is. The evaluation framework measures *how good* it is, against a labelled set of questions.
+
+## Evaluation set
+
+A JSON list of questions (see `eval/eval_set.example.json`):
+
+```json
+{
+  "id": "q1",
+  "question": "What biomarkers are used in breast cancer?",
+  "reference_answer": "HER2, ER/PR status and Ki-67.",
+  "relevant_sources": ["paper_1.pdf"],
+  "relevant_chunks": [["paper_1.pdf", 12]],
+  "answerable": true
+}
+```
+
+* `relevant_chunks` gives chunk-level labels; `relevant_sources` gives looser PDF-level labels.
+* `"answerable": false` questions check that the system says *"not found"* instead of hallucinating.
+
+You can write the set by hand, or **generate it automatically**: the generator picks chunks from every PDF, asks Gemini for a question answerable only from that chunk, and uses the chunk as ground truth. It also adds unanswerable on-topic questions. Review the generated file before reporting numbers.
+
+## Metrics
+
+| Level | Metric | What it tells you |
+|---|---|---|
+| Retrieval | **Hit@k** | Was at least one relevant chunk retrieved? |
+| Retrieval | **Precision@k / Recall@k** | Share of retrieved chunks that are relevant / share of relevant chunks retrieved |
+| Retrieval | **MRR, nDCG@k** | How high the relevant chunks are ranked |
+| Retrieval | **Context recall** | Share of the reference answer's key words present in the retrieved context |
+| Answer | **Token F1, Semantic similarity** | Overlap / embedding similarity with the reference answer (no LLM needed) |
+| Answer (LLM judge) | **Faithfulness** | Share of the answer's claims supported by the retrieved context (low = hallucination) |
+| Answer (LLM judge) | **Correctness, Relevance** | Gemini scores 1–5, rescaled to 0–1 |
+| Safety | **Refusal accuracy** | Unanswerable questions correctly refused |
+| Safety | **False refusal rate** | Answerable questions wrongly refused (lower is better) |
+
+Each run compares up to three retrieval setups: `semantic` (FAISS), `hybrid` (FAISS + BM25) and `hybrid_rerank` (hybrid + CrossEncoder).
+
+## In the app
+
+**Section 5 – Batch Evaluation**: upload or auto-generate an eval set, choose configs, then run either *retrieval only* (fast, no API calls) or *full RAG* with Gemini answers and an optional Gemini judge. Results show as a comparison chart and table, with CSV and Markdown report downloads.
+
+## From the command line
+
+```bash
+# 1. Generate a test set from your PDFs, then review/edit it
+python evaluate.py --pdf-dir data/uploads --generate 25 --unanswerable 5 \
+                   --save-eval-set eval/eval_set.json --generate-only
+
+# 2. Compare retrieval setups (no LLM calls)
+python evaluate.py --pdf-dir data/uploads --eval-set eval/eval_set.json --retrieval-only
+
+# 3. Full evaluation with Gemini answers + Gemini judge
+python evaluate.py --pdf-dir data/uploads --eval-set eval/eval_set.json \
+                   --generator gemini --configs hybrid,hybrid_rerank --judge-sleep 1
+```
+
+Each run writes `eval_results/<timestamp>/` with `per_question.csv`, `summary.csv`, `summary.json` and `report.md`, and appends to `eval_results/history.csv` so you can track metrics across configuration changes.
+
+## Tests
+
+```bash
+pytest
+```
+
+Runs offline unit tests for every metric plus an end-to-end test of the pipeline and evaluation loop (real FAISS/BM25, stand-in embedding model and LLM).
 
 ---
 
@@ -590,11 +674,12 @@ sentencepiece
 torch
 numpy
 rank-bm25
+pandas
 plotly
-typing_extensions
 google-genai
 python-dotenv
-streamlit
+streamlit>=1.50
+pytest
 ```
 
 Install with:
@@ -665,23 +750,15 @@ Thumbs.db
 Potential extensions include:
 
 * [ ] LangGraph-based workflow orchestration
-* [ ] RAGAS-based evaluation
-* [ ] Ground-truth evaluation dataset
-* [ ] Context Precision
-* [ ] Context Recall
-* [ ] Faithfulness
-* [ ] Answer Relevancy
-* [ ] Answer Correctness
-* [ ] Automated evaluation over 50–100 benchmark questions
-* [ ] Retrieval quality comparison: FAISS vs BM25 vs Hybrid
-* [ ] Reranker performance comparison
+* [ ] RAGAS cross-check of the built-in metrics
+* [ ] Hand-verified benchmark of 50–100 questions
+* [ ] Tune chunk size / hybrid weights using the evaluation harness
 * [ ] Persistent vector database
 * [ ] Metadata filtering
 * [ ] PDF page-level citations
 * [ ] Conversation memory
 * [ ] Streaming responses
-* [ ] Experiment tracking
-* [ ] Evaluation history across model/configuration changes
+* [ ] Experiment tracking (MLflow / W&B)
 
 ---
 
@@ -745,7 +822,11 @@ The current system combines:
 * ✅ Gemini / FLAN-T5 generation
 * ✅ Literature review generation
 * ✅ Streamlit interface
-* ✅ Retrieval and performance dashboard
+* ✅ Query performance dashboard
+* ✅ Ground-truth RAG evaluation (retrieval, faithfulness, correctness, refusal)
+* ✅ Synthetic test-set generation
+* ✅ Retrieval config comparison: FAISS vs Hybrid vs Hybrid + Rerank
+* ✅ Evaluation history (`eval_results/history.csv`)
 * ✅ End-to-end pipeline testing
 
 
