@@ -674,11 +674,12 @@ sentencepiece
 torch
 numpy
 rank-bm25
+pandas
 plotly
-typing_extensions
 google-genai
 python-dotenv
-streamlit
+streamlit>=1.50
+pytest
 ```
 
 Install with:
