@@ -1,33 +1,39 @@
 from src.config import RERANKER_MODEL_NAME
-from sentence_transformers.cross_encoder import CrossEncoder
 
 
-def load_reranker(model_name: str = RERANKER_MODEL_NAME) -> CrossEncoder:
-    
+def load_reranker(model_name: str = RERANKER_MODEL_NAME):
+    """Loads a CrossEncoder reranker (imported lazily so the app starts fast)."""
+    from sentence_transformers.cross_encoder import CrossEncoder
     return CrossEncoder(model_name)
 
 
 def rerank_chunks(
     question: str,
     chunks: list,
-    reranker: CrossEncoder,
+    reranker,
     top_k: int,
 ) -> list:
-    
+    """
+    Re-scores (question, chunk) pairs with a CrossEncoder and keeps the
+    best `top_k`. The original retrieval score is kept in "score" (so the
+    relevance gate still works); the CrossEncoder score goes in
+    "rerank_score".
+    """
     if not chunks:
         return chunks
 
-    # Build (question, passage) pairs — the CrossEncoder input format.
     pairs = [(question, chunk["text"]) for chunk in chunks]
-
-   
     ce_scores = reranker.predict(pairs)
 
-    # Zip scores with chunks, sort descending, return top_k.
     ranked = sorted(
         zip(ce_scores, chunks),
-        key=lambda x: x[0],
+        key=lambda x: float(x[0]),
         reverse=True,
     )
 
-    return [chunk for _, chunk in ranked[:top_k]]
+    out = []
+    for score, chunk in ranked[:top_k]:
+        chunk = dict(chunk)
+        chunk["rerank_score"] = float(score)
+        out.append(chunk)
+    return out

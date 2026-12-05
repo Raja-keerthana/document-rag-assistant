@@ -214,3 +214,38 @@ def build_timing_chart(
         paper_bgcolor="rgba(0,0,0,0)",
     )
     return fig
+
+
+# ------------------------------------------------------------------
+# Batch evaluation charts
+# ------------------------------------------------------------------
+
+def build_eval_comparison_chart(summary_records: list, metrics: list, labels: dict) -> go.Figure:
+    """Grouped bar chart: one group per metric, one bar per retrieval config."""
+    fig = go.Figure()
+    shown = [m for m in metrics if any(r.get(m) is not None for r in summary_records)]
+    palette = ["#4C78A8", "#F58518", "#54A24B", "#B279A2"]
+
+    for i, rec in enumerate(summary_records):
+        values = [rec.get(m) for m in shown]
+        fig.add_trace(go.Bar(
+            name=rec["config"],
+            x=[labels.get(m, m) for m in shown],
+            y=values,
+            marker_color=palette[i % len(palette)],
+            text=[f"{v:.2f}" if v is not None else "" for v in values],
+            textposition="outside",
+            hovertemplate="%{x}: %{y:.3f}<extra>" + rec["config"] + "</extra>",
+        ))
+
+    fig.update_layout(
+        title="Evaluation Metrics by Retrieval Config (higher is better)",
+        barmode="group",
+        yaxis=dict(range=[0, 1.1], title="Score (0-1)"),
+        height=420,
+        margin=dict(t=55, b=10, l=10, r=10),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig

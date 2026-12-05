@@ -1,3 +1,6 @@
+import json
+
+import pandas as pd
 import streamlit as st
 
 from src.config import EMBEDDING_MODEL_NAME, LLM_MODEL_NAME
@@ -7,13 +10,28 @@ from src.embeddings import load_embedding_model, generate_embeddings
 from src.vector_store import build_faiss_index, build_metadata_store, build_bm25_index
 from src.llm import load_llm
 from src.pipeline import run_rag_pipeline, generate_literature_review
-from src.evaluator import (                      # ← new import for dashboard
+from src.evaluator import (
     compute_metrics,
     build_similarity_bar_chart,
     build_source_pie_chart,
     build_contribution_pie_chart,
     build_timing_chart,
+    build_eval_comparison_chart,
 )
+from src.pipeline import run_retrieval_only
+from src.reranker import load_reranker
+from src.llm import generate_answer_gemini
+from src.rag_eval import (
+    DEFAULT_CONFIGS,
+    METRIC_LABELS,
+    SUMMARY_METRICS,
+    validate_eval_set,
+    run_evaluation,
+    summarize,
+    to_markdown_report,
+    make_gemini_judge,
+)
+from src.testset_generator import generate_eval_set
 
 
 st.set_page_config(
@@ -46,6 +64,10 @@ def init_session_state():
         "last_question": None,
         "last_result": None,
         "literature_review": None,
+        "reranker": None,
+        "eval_set": None,
+        "eval_rows": None,
+        "eval_summary": None,
     }
 
     for key, value in defaults.items():
@@ -56,6 +78,14 @@ def init_session_state():
 # ------------------------------------------------------------------
 # Backend orchestration
 # ------------------------------------------------------------------
+
+def get_reranker():
+    """Load the CrossEncoder only when it is first needed."""
+    if st.session_state.reranker is None:
+        with st.spinner("Loading reranker model..."):
+            st.session_state.reranker = load_reranker()
+    return st.session_state.reranker
+
 
 def process_uploaded_files(uploaded_files):
     uploaded_dict = {f.name: f.getvalue() for f in uploaded_files}
@@ -210,6 +240,12 @@ def render_qa_section():
         horizontal=True,
     )
 
+    use_reranker = st.checkbox(
+        "Rerank retrieved chunks with a CrossEncoder",
+        value=False,
+        help="Fetches more candidates, then reorders them with a cross-encoder. Slower, often more precise.",
+    )
+
     question = st.text_input(
         "Your question",
         placeholder="e.g. What biomarkers are used in breast cancer?",
@@ -235,6 +271,7 @@ def render_qa_section():
                     llm_pipeline=st.session_state.llm_pipeline,
                     generator="gemini" if generator == "Gemini 2.5 Flash" else "local",
                     bm25_index=st.session_state.bm25_index,
+                    reranker=get_reranker() if use_reranker else None,
                 )
 
             st.session_state.last_question = question
@@ -273,7 +310,8 @@ def render_literature_review_section():
 
 def render_evaluation_dashboard():
     
-    st.header("4. Evaluation Dashboard")
+    st.header("4. Query Performance Dashboard")
+    st.caption("Latency and retrieval breakdown for the last question. For quality metrics, use Section 5.")
 
     if not st.session_state.last_result:
         st.info("Ask a question in Section 2 to populate the dashboard.")
@@ -341,13 +379,13 @@ def render_evaluation_dashboard():
     with col_left:
         st.plotly_chart(
             build_similarity_bar_chart(result["sources"]),
-            use_container_width=True,
+            width="stretch",
         )
 
     with col_right:
         st.plotly_chart(
             build_source_pie_chart(metrics["source_counts"]),
-            use_container_width=True,
+            width="stretch",
         )
 
     # ------------------------------------------------------------------
@@ -358,7 +396,7 @@ def render_evaluation_dashboard():
     with col_left2:
         st.plotly_chart(
             build_contribution_pie_chart(metrics["contribution_counts"]),
-            use_container_width=True,
+            width="stretch",
         )
 
     with col_right2:
@@ -367,8 +405,176 @@ def render_evaluation_dashboard():
                 metrics["retrieval_time_ms"],
                 metrics["generation_time_ms"],
             ),
-            use_container_width=True,
+            width="stretch",
         )
+
+
+def _render_eval_set_source():
+    """Upload or auto-generate an evaluation set."""
+    tab_upload, tab_generate = st.tabs(["Upload eval set", "Auto-generate with Gemini"])
+
+    with tab_upload:
+        st.caption(
+            "JSON list of {question, reference_answer, relevant_sources and/or "
+            "relevant_chunks, answerable}. See eval/eval_set.example.json."
+        )
+        eval_file = st.file_uploader("Evaluation set (.json)", type=["json"], key="eval_upload")
+        if eval_file is not None:
+            try:
+                st.session_state.eval_set = validate_eval_set(json.loads(eval_file.getvalue()))
+            except (ValueError, json.JSONDecodeError) as e:
+                st.error(f"Invalid evaluation set: {e}")
+
+    with tab_generate:
+        st.caption(
+            "Creates questions from your indexed chunks; each question's source chunk "
+            "becomes its ground truth. Review the set before trusting the numbers."
+        )
+        c1, c2 = st.columns(2)
+        n_q = c1.number_input("Answerable questions", 5, 100, 20, step=5)
+        n_neg = c2.number_input("Unanswerable questions", 0, 30, 5)
+        if st.button("Generate test set"):
+            if st.session_state.chunk_metadata is None:
+                st.error("Please upload and process documents first.")
+            else:
+                bar = st.progress(0.0, text="Generating questions...")
+                items = generate_eval_set(
+                    st.session_state.chunk_metadata,
+                    generate_answer_gemini,
+                    n_questions=int(n_q),
+                    n_unanswerable=int(n_neg),
+                    progress_cb=lambda d, t: bar.progress(d / t, text=f"Generating questions {d}/{t}"),
+                )
+                bar.empty()
+                if not items:
+                    st.error("No questions were generated. Check your GEMINI_API_KEY.")
+                else:
+                    st.session_state.eval_set = validate_eval_set(items)
+
+    if st.session_state.eval_set:
+        n_total = len(st.session_state.eval_set)
+        n_ans = sum(1 for i in st.session_state.eval_set if i["answerable"])
+        st.success(f"Eval set loaded: {n_total} questions ({n_ans} answerable, {n_total - n_ans} unanswerable)")
+        with st.expander("Preview / download eval set"):
+            st.dataframe(pd.DataFrame(st.session_state.eval_set), width="stretch")
+            st.download_button(
+                "Download eval set (.json)",
+                json.dumps(st.session_state.eval_set, indent=2),
+                file_name="eval_set.json",
+                mime="application/json",
+            )
+
+
+def render_batch_evaluation():
+    st.header("5. Batch Evaluation")
+    st.caption(
+        "Scores retrieval and answer quality over a set of labelled questions, "
+        "and compares retrieval setups side by side."
+    )
+
+    if st.session_state.faiss_index is None:
+        st.info("Upload and process documents first.")
+        return
+
+    _render_eval_set_source()
+
+    if not st.session_state.eval_set:
+        return
+
+    st.subheader("Run settings")
+    config_names = st.multiselect(
+        "Retrieval configs to compare",
+        list(DEFAULT_CONFIGS.keys()),
+        default=["semantic", "hybrid"],
+        help="semantic = FAISS only · hybrid = FAISS + BM25 · hybrid_rerank = hybrid + CrossEncoder",
+    )
+    mode = st.radio(
+        "What to evaluate",
+        ["Retrieval only (fast, free)", "Full RAG with Gemini answers"],
+        horizontal=True,
+    )
+    full = mode.startswith("Full")
+    use_judge = full and st.checkbox(
+        "Use Gemini as judge (faithfulness, correctness, relevance)", value=True,
+    )
+    k = st.slider("Top-k", 1, 10, 5)
+
+    if full:
+        n_calls = len(st.session_state.eval_set) * len(config_names) * (2 if use_judge else 1)
+        st.caption(f"This run makes about {n_calls} Gemini API calls.")
+
+    if st.button("Run evaluation", type="primary", disabled=not config_names):
+        judge_fn = make_gemini_judge() if use_judge else None
+        rows = []
+        for name in config_names:
+            cfg = DEFAULT_CONFIGS[name]
+            bm25 = st.session_state.bm25_index if cfg.use_bm25 else None
+            rr = get_reranker() if cfg.use_reranker else None
+
+            if full:
+                def run_fn(q, b=bm25, r=rr):
+                    return run_rag_pipeline(
+                        q, st.session_state.embedding_model, st.session_state.faiss_index,
+                        st.session_state.chunk_metadata, st.session_state.llm_pipeline,
+                        generator="gemini", k=k, bm25_index=b, reranker=r,
+                    )
+            else:
+                def run_fn(q, b=bm25, r=rr):
+                    return run_retrieval_only(
+                        q, st.session_state.embedding_model, st.session_state.faiss_index,
+                        st.session_state.chunk_metadata, k=k, bm25_index=b, reranker=r,
+                    )
+
+            bar = st.progress(0.0, text=f"Evaluating {name}...")
+            rows += run_evaluation(
+                st.session_state.eval_set, run_fn, name, k,
+                embed_model=st.session_state.embedding_model,
+                judge_fn=judge_fn,
+                progress_cb=lambda d, t, n=name: bar.progress(d / t, text=f"Evaluating {n}: {d}/{t}"),
+            )
+            bar.empty()
+
+        st.session_state.eval_rows = rows
+        st.session_state.eval_summary = summarize(rows)
+
+    summary = st.session_state.eval_summary
+    if summary is None or summary.empty:
+        return
+
+    st.subheader("Results")
+    records = summary.to_dict(orient="records")
+    st.plotly_chart(
+        build_eval_comparison_chart(
+            records,
+            [m for m in SUMMARY_METRICS if m != "false_refusal"],
+            METRIC_LABELS,
+        ),
+        width="stretch",
+    )
+
+    display = summary.rename(columns=METRIC_LABELS)
+    display = display.dropna(axis=1, how="all")
+    st.dataframe(display, width="stretch", hide_index=True)
+
+    if summary["n_errors"].sum():
+        st.warning(f"{int(summary['n_errors'].sum())} question(s) errored; see the per-question table.")
+
+    per_q = pd.DataFrame(st.session_state.eval_rows)
+    with st.expander("Per-question results"):
+        st.dataframe(per_q, width="stretch")
+
+    run_info = {
+        "PDFs": len(st.session_state.processed_files),
+        "Chunks": st.session_state.num_chunks,
+        "Questions": len(st.session_state.eval_set),
+        "Top-k": k,
+        "Embedding model": EMBEDDING_MODEL_NAME,
+    }
+    c1, c2 = st.columns(2)
+    c1.download_button("Download per-question CSV", per_q.to_csv(index=False),
+                       file_name="per_question.csv", mime="text/csv")
+    c2.download_button("Download report (.md)", to_markdown_report(summary, run_info),
+                       file_name="report.md", mime="text/markdown")
 
 
 # ------------------------------------------------------------------
@@ -388,7 +594,9 @@ def main():
     st.divider()
     render_literature_review_section()
     st.divider()
-    render_evaluation_dashboard()    
+    render_evaluation_dashboard()
+    st.divider()
+    render_batch_evaluation()
 
 
 if __name__ == "__main__":

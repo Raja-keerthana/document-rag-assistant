@@ -5,3 +5,4 @@ data/uploads/*.pdf
 
 data/index/
 .env
+eval_results/

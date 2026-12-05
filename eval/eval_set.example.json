@@ -1,0 +1,23 @@
+[
+  {
+    "id": "q1",
+    "question": "What biomarkers are used in breast cancer?",
+    "reference_answer": "HER2, estrogen receptor (ER) and progesterone receptor (PR) status, and Ki-67.",
+    "relevant_sources": ["paper_1.pdf"],
+    "answerable": true
+  },
+  {
+    "id": "q2",
+    "question": "Which dataset was used to train the model in the study?",
+    "reference_answer": "The TCGA-BRCA cohort.",
+    "relevant_sources": ["paper_2.pdf"],
+    "relevant_chunks": [["paper_2.pdf", 4]],
+    "answerable": true
+  },
+  {
+    "id": "neg1",
+    "question": "What is the treatment protocol for pancreatic cancer in elderly patients?",
+    "reference_answer": "",
+    "answerable": false
+  }
+]
